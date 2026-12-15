@@ -10,9 +10,49 @@ const stub = new Proxy(function () {}, {
   apply: () => stub,
   construct: () => stub,
 });
+const actors = new Set();
+const chrome = new Set();
+const timers = new Map();
+let nextTimer = 1;
+class Actor {
+  constructor(props) {
+    bump('actor');
+    Object.assign(this, props);
+    this.handlers = {};
+    this.children = [];
+    actors.add(this);
+  }
+  connect(signal, handler) { this.handlers[signal] = handler; }
+  add_child(child) { this.children.push(child); }
+  destroy() {
+    assert.ok(actors.delete(this), 'actor destroyed once');
+    chrome.delete(this);
+    this.handlers.destroy?.();
+    for (const child of this.children) child.destroy();
+  }
+  show() { this.visible = true; }
+  hide() { this.visible = false; }
+  get_text() { return this.text; }
+  get_preferred_width() { return [0, 60]; }
+  set_pivot_point() {}
+  set_position() {}
+  ease() {}
+  remove_all_transitions() {}
+  queue_repaint() { assert.ok(actors.has(this)); }
+}
+function idle() {
+  assert.equal(chrome.size, 0, 'no stage chrome');
+  assert.equal(actors.size, 0, 'no live actors');
+  assert.equal(timers.size, 0, 'no frame sources');
+}
+function tick(time) {
+  globalThis.helperClock = time;
+  for (const [id, callback] of timers) if (!callback()) timers.delete(id);
+}
 globalThis.helperMocks = {
   Gio: {
     _promisify() {},
+    MemoryOutputStream: { new_resizable: () => stub },
     DBusExportedObject: { wrapJSObject: () => {
       bump('wrap');
       return { export: () => bump('export'), unexport: () => bump('unexport') };
@@ -22,16 +62,27 @@ globalThis.helperMocks = {
   },
   GLib: {
     get_monotonic_time: () => (globalThis.helperClock ?? 0) * 1_000_000,
-    timeout_add: () => bump('timer'), source_remove: () => bump('remove'),
+    SOURCE_REMOVE: false, SOURCE_CONTINUE: true,
+    timeout_add(_priority, _ms, callback) {
+      bump('timer');
+      const id = nextTimer++;
+      timers.set(id, callback);
+      return id;
+    },
+    source_remove(id) { assert.ok(timers.delete(id)); bump('remove'); },
   },
-  Shell: { Screenshot: class {} },
-  St: new Proxy({}, { get: () => class { constructor() { bump('actor'); return stub; } } }),
+  Shell: { Screenshot: class {
+    constructor() { bump('screenshot'); }
+    screenshot() { bump('capture'); }
+  } },
+  Meta: { WindowType: { NORMAL: 0, MODAL_DIALOG: 4, OVERRIDE_OTHER: 15 } },
+  St: { DrawingArea: Actor, Label: Actor, BoxLayout: Actor },
   Clutter: stub, Cogl: stub,
   cairo: new Proxy(function () {}, {
     get: () => globalThis.helperMocks.cairo,
     construct: () => { bump('cairo'); return stub; },
   }),
-  Main: { layoutManager: stub },
+  Main: { layoutManager: { addTopChrome: actor => chrome.add(actor) } },
 };
 register(`data:text/javascript,${encodeURIComponent(`
 export async function resolve(specifier, context, next) {
@@ -60,28 +111,79 @@ for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47',
   const { default: Extension } = await import(`${extension}?${version}`);
   const helper = new Extension();
   for (const key of Object.keys(counts)) delete counts[key];
-  if (Number.parseInt(version, 10) >= 50) {
-    assert.throws(() => helper.enable(), {
-      message: 'winrects@cua is unsupported on GNOME Shell 50 or newer for session safety',
-    });
-    assert.deepEqual(counts, {});
+  if (version.startsWith('50')) {
+    assert.throws(() => helper.enable(), { message: 'winrects@cua is unsupported on GNOME Shell 50 for session safety' });
     helper.disable();
     assert.deepEqual(counts, {});
-  } else {
-    helper.enable();
-    assert.equal(helper.GetVersion(), 13);
-    assert.equal(counts.export, 1);
-    assert.equal(counts.own, 1);
-    assert.equal(counts.actor, 5);
-    assert.equal(counts.timer, 1);
-    helper.disable();
-    assert.equal(counts.unexport, 1);
-    assert.equal(counts.unown, 1);
-    assert.equal(counts.remove, 1);
+    idle();
+    continue;
   }
+  helper.enable();
+  assert.equal(helper.GetVersion(), 13);
+  assert.equal(counts.export, 1);
+  assert.equal(counts.own, 1);
+  assert.equal(counts.actor, undefined, 'enable creates no actors');
+  assert.equal(counts.timer, undefined, 'enable starts no timer');
+  idle();
+  globalThis.get_window_actors = () => [0, 4, 15, 900].map(type => ({
+    meta_window: {
+      get_window_type: () => type, get_frame_rect: () => ({}),
+      get_stable_sequence: () => type + 1, get_pid: () => 42, get_title: () => '',
+    },
+  }));
+  globalThis.display = {
+    get_n_monitors: () => 0, get_size: () => [1920, 1080],
+    sort_windows_by_stacking: windows => windows,
+  };
+  assert.deepEqual(JSON.parse(helper.GetRects()).map(w => w.type),
+    ['normal', 'modal_dialog', 'override_other', 'unknown']);
+  let error;
+  await helper.CaptureAsync([], { return_dbus_error: name => { error = name; } });
+  assert.equal(error, 'org.cua.WinRects.CaptureFailed');
+  assert.equal(counts.screenshot, undefined, 'no screenshot construction without monitors');
+  globalThis.display.get_n_monitors = () => 1;
+  globalThis.display.get_size = () => [0, 1080];
+  error = null;
+  await helper.CaptureAsync([], { return_dbus_error: name => { error = name; } });
+  assert.equal(error, 'org.cua.WinRects.CaptureFailed');
+  assert.equal(counts.capture, undefined, 'no screenshot call for invalid size');
+  helper.SetSessionLabel('session');
+  helper.SetCursorColor('#123456');
+  idle();
+  helper.MoveCursor(10, 20);
+  assert.equal(chrome.size, 2);
+  assert.equal(timers.size, 1);
+  assert.ok(helper._cursor.visible && helper._badge.visible);
+  helper.HideCursor();
+  idle();
+  helper.ClickPulse(20, 30);
+  assert.equal(helper._badgeLabel.get_text(), 'session');
+  assert.ok(helper._badge.visible);
+  helper.HideCursor();
+  helper.SetCursorState('text', 'key', 'field', true);
+  tick(0);
+  assert.ok(helper._badge.visible);
+  helper.SetCursorState('text', '', '', false);
+  tick(1);
+  tick(2);
+  idle();
+  helper.MoveCursor(1, 2);
+  helper.disable();
+  idle();
+  assert.equal(counts.unexport, 1);
+  assert.equal(counts.unown, 1);
+  for (const actor of ['_cursor', '_badge']) {
+    helper.enable();
+    helper.MoveCursor(3, 4);
+    helper[actor].destroy(); // Shell tears down chrome before disable.
+    assert.equal(timers.size, 0);
+    helper.disable();
+    idle();
+  }
+  delete globalThis.helperClock;
 }
 const metadata = JSON.parse(await readFile(new URL('metadata.json', extension)));
-assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
+assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49', '51']);
 
 // API 11: the helper plays cua-driver's planned poses and paints its halo.
 {
@@ -126,7 +228,7 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   // The float clock at the last sample: phase 7.3 s, held 0.1 s from 0.
   const rest = [7.3, 0.1, 0];
   helper.PlayCursorPath(JSON.stringify({ samples, arrival: 0.4, rest }));
-  assert.equal(counts.timer, 1, 'one frame timer while the path plays');
+  assert.equal(timers.size, 2, 'repaint and path timers while the path plays');
   assert.ok(helper._path);
   near(helper._pose(100).dy, -1);
   near(helper._pose(100.1).dx, 0.75);
@@ -198,6 +300,11 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   helper.PlayCursorPath(JSON.stringify({ samples, arrival: 0.4, rest }));
   helper.HideCursor();
   assert.equal(helper._path, null, 'hiding stops the path');
+  idle();
+  helper.PlayCursorPath(JSON.stringify({ samples, arrival: 0.4, rest }));
+  helper._badge.destroy();
+  assert.equal(timers.size, 0, 'shutdown cancels both path and repaint');
   helper.disable();
+  idle();
   delete globalThis.helperClock;
 }
