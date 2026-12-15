@@ -1783,6 +1783,8 @@ mod hyprland_frame_tests {
     }
 }
 
+mod gnome_frame;
+
 /// Resolve native window `xid` to the ordinal of the application top-level that
 /// renders it, or `None` when that cannot be proven. `None` means the walk stays
 /// application-wide: callers that merely want a tree carry on, and callers that
@@ -1893,6 +1895,11 @@ async fn resolve_window_frame(
         } else {
             correlate_hyprland_frame(&frames, &clients, target)
         };
+    }
+    if crate::wayland::is_wayland() {
+        if let Some(ordinal) = gnome_frame::resolve(conn, seeds, pid, xid).await {
+            return Some(ordinal);
+        }
     }
     if seeds.len() == 1 {
         // One top-level: on X11, and on compositors without a GNOME Shell,
