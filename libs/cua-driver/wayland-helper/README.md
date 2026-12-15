@@ -11,7 +11,8 @@ It exposes `org.cua.WinRects` on the session bus:
   accepts it after resolving the immutable D-Bus owner and proving the owner is
   the current user's system-installed `gnome-shell` process.
 - `GetRects() -> json`: every window's frame geometry and surface-buffer
-  origin. cua-driver combines the buffer origin with AT-SPI
+  origin, plus `type` (lowercase Mutter window type, e.g. `normal` or
+  `modal_dialog`, or `unknown`). cua-driver combines the buffer origin with AT-SPI
   `CoordType::Window` per-widget coords: `screen = origin + window_xy`. This is
   the GNOME analogue of the X11 `_GTK_FRAME_EXTENTS` reconstruction (AT-SPI's
   `CoordType::Screen` is `(0,0)` for every widget on Mutter). Keeping the frame
@@ -75,20 +76,11 @@ needed (unlike libei/RemoteDesktop).
 
 ## GNOME Shell compatibility
 
-GNOME 45–49 remain supported. GNOME 50 and newer are temporarily refused
-for session safety following reports of session-ending crashes. This is
-containment, not a fix for the underlying native crash. Without the helper,
-window geometry, capture, activation, and the agent cursor are unavailable.
-
-Existing v8/v10 users on GNOME 50 must run
-`gnome-extensions disable winrects@cua` before further diagnostics and keep
-it disabled. Replacing files does not unload an already-active extension.
-
-API 11 adds `PlayCursorPath` and `SetCursorLook`, API 13 adds `Move`, and both
-keep this guard. T3 Code's v10 does
-not have this safety guard. Both installers overwrite an installed helper
-of the same version, so whichever app installed last determines whether the
-guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
+This fork supports GNOME Shell 45–49 and 51. Shell 50 remains refused
+because it is untested here and has reported session crashes. Without a
+monitor, `Capture` returns `CaptureFailed` before taking a stage screenshot,
+even if Shell reports a nonzero display size.
+Cursor actors and timers exist only while needed.
 
 ## Install
 
@@ -99,8 +91,7 @@ guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
 gnome-extensions info winrects@cua
 ```
 
-On GNOME 45–49, expect State: ACTIVE. On GNOME 50 and newer, expect
-OUT OF DATE or ERROR instead.
+Expect `State: ACTIVE`.
 
 cua-driver auto-detects it at runtime (`wayland::shell_helper`). AX operations
 still work when it is absent, but pixel geometry, the Shell cursor, and safe
@@ -146,7 +137,7 @@ any copy serve every client:
   first defined in T3 Code's Linux patch to Cua Driver 0.34.0
   ([pingdotgg/t3code#16975](https://github.com/pingdotgg/t3code/pull/16975))
   and are adopted here unchanged, so T3 Code's v10 and this v10 are
-  API-compatible (the safety restriction above differs). Coordinate any new number with apps that bundle the helper.
+  API-compatible. Coordinate any new number with apps that bundle the helper.
 - Installers never downgrade. `install.sh` and the cua-driver installers keep
   an installed helper whose version is newer than the bundled one, and say so.
   `install.sh --force` replaces it anyway.

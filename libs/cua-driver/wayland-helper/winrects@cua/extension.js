@@ -13,6 +13,12 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
 Gio._promisify(Shell.Screenshot, 'composite_to_stream');
 
+const WINDOW_TYPES = new Map([
+  'normal', 'desktop', 'dock', 'dialog', 'modal_dialog', 'toolbar', 'menu', 'utility',
+  'splashscreen', 'dropdown_menu', 'popup_menu', 'tooltip', 'notification', 'combo',
+  'dnd', 'override_other',
+].map(name => [Meta.WindowType[name.toUpperCase()], name]));
+
 const IFACE = `<node><interface name="org.cua.WinRects">
 <method name="GetVersion"><arg type="u" direction="out" name="version"/></method>
 <method name="GetRects"><arg type="s" direction="out" name="json"/></method>
@@ -628,9 +634,9 @@ function drawBadgeChip(cr, glyph, filled, fillColor) {
 
 export default class WinRectsExtension extends Extension {
   enable() {
+    if (Number.parseInt(Config.PACKAGE_VERSION, 10) === 50)
+      throw new Error('winrects@cua is unsupported on GNOME Shell 50 for session safety');
     this._captureClones = new Map();
-    if (Number.parseInt(Config.PACKAGE_VERSION, 10) >= 50)
-      throw new Error('winrects@cua is unsupported on GNOME Shell 50 or newer for session safety');
     this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
     this._impl.export(Gio.DBus.session, '/org/cua/WinRects');
     this._nameId = Gio.bus_own_name(
@@ -650,13 +656,28 @@ export default class WinRectsExtension extends Extension {
     this._endingAt = null;
     this._fillColor = [94, 192, 232];
     this._fillColorCss = '#5ec0e8';
-    this._glowSurface = createGlowSurface(this._fillColor);
+    this._sessionLabel = '';
+    this._cursorX = null;
+    this._cursorY = null;
     // Null until cua-driver sends a look: an older driver keeps the glow.
     this._look = null;
     this._path = null;
     this._pathFrameId = 0;
     // The float clock at `at`: a fresh cursor floats fully.
     this._rest = { at: nowSeconds(), phase: 0, hold: 3600, from: 0 };
+  }
+  _expireAction(now) {
+    if (this._endingAt !== null && now >= this._endingAt) this._setCursorState('idle', '', '');
+    if (
+      ONE_SHOT_ACTIONS.has(this._action) &&
+      now - this._actionStarted >= ACTION_DURATIONS[this._action]
+    )
+      this._setCursorState('idle', '', '');
+  }
+  _ensureCursor() {
+    if (this._cursor) return;
+    this._expireAction(nowSeconds());
+    this._glowSurface = createGlowSurface(this._fillColor);
     this._cursor = new St.DrawingArea({
       width: ACTOR_SIZE,
       height: ACTOR_SIZE,
@@ -694,7 +715,7 @@ export default class WinRectsExtension extends Extension {
     this._cursor.set_pivot_point(0.5, 0.5);
     Main.layoutManager.addTopChrome(this._cursor);
     this._badgeLabel = new St.Label({
-      text: '',
+      text: this._sessionLabel,
       visible: false,
       y_align: Clutter.ActorAlign.CENTER,
       style: 'font-size: 11px; font-weight: 600; color: white;',
@@ -729,19 +750,24 @@ export default class WinRectsExtension extends Extension {
     this._badge.add_child(this._deliveryChip);
     this._badge.add_child(this._targetChip);
     Main.layoutManager.addTopChrome(this._badge);
-    this._cursorX = null;
-    this._cursorY = null;
+    // Shell can destroy chrome before disable() during shutdown.
+    this._cursor.connect('destroy', () => {
+      this._cursor = null;
+      this._stopFrames();
+    });
+    this._badge.connect('destroy', () => {
+      this._badge = null;
+      this._badgeLabel = null;
+      this._deliveryChip = null;
+      this._targetChip = null;
+      this._stopFrames();
+    });
     this._badgeRevealedAt = null;
     this._modifierFadeAt = null;
     this._frameId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 33, () => {
       if (!this._cursor) return GLib.SOURCE_REMOVE;
       const now = nowSeconds();
-      if (this._endingAt !== null && now >= this._endingAt) this._setCursorState('idle', '', '');
-      if (
-        ONE_SHOT_ACTIONS.has(this._action) &&
-        now - this._actionStarted >= ACTION_DURATIONS[this._action]
-      )
-        this._setCursorState('idle', '', '');
+      this._expireAction(now);
       if (this._cursor.visible) this._cursor.queue_repaint();
       let labelAlpha = this._badgeRevealedAt === null ? 0 : 1;
       if (this._badgeRevealedAt !== null) {
@@ -787,35 +813,38 @@ export default class WinRectsExtension extends Extension {
           this._badge.hide();
         }
       }
+      if (!this._cursor.visible && !this._badge.visible && this._modifierFadeAt === null) {
+        this._frameId = 0;
+        this._destroyCursor();
+        return GLib.SOURCE_REMOVE;
+      }
       return GLib.SOURCE_CONTINUE;
     });
   }
-  disable() {
-    for (const entry of this._captureClones.values()) {
-      GLib.source_remove(entry.timeout);
-      entry.clone.destroy();
-    }
-    this._captureClones.clear();
+  _stopFrames() {
     if (this._frameId) {
       GLib.source_remove(this._frameId);
       this._frameId = 0;
     }
     this._stopPath();
-    if (this._cursor) {
-      this._cursor.destroy();
-      this._cursor = null;
-    }
-    if (this._badge) {
-      this._badge.destroy();
-      this._badge = null;
-    }
-    this._badgeLabel = null;
-    this._deliveryChip = null;
-    this._targetChip = null;
+  }
+  _destroyCursor() {
+    this._stopFrames();
+    this._cursor?.destroy();
+    this._badge?.destroy();
     if (this._glowSurface) {
       this._glowSurface.finish();
       this._glowSurface = null;
     }
+  }
+  disable() {
+    if (!this._captureClones) return;
+    for (const entry of this._captureClones.values()) {
+      GLib.source_remove(entry.timeout);
+      entry.clone.destroy();
+    }
+    this._captureClones.clear();
+    this._destroyCursor();
     if (this._impl) {
       this._impl.unexport();
       this._impl = null;
@@ -851,6 +880,7 @@ export default class WinRectsExtension extends Extension {
       out.push({
         id: w.get_stable_sequence(),
         pid: w.get_pid(),
+        type: WINDOW_TYPES.get(w.get_window_type()) ?? 'unknown',
         title: w.get_title() ?? '',
         x: r.x,
         y: r.y,
@@ -958,6 +988,8 @@ export default class WinRectsExtension extends Extension {
   }
   async CaptureAsync(_params, invocation) {
     try {
+      // A headless stage can report a positive size but have no render target.
+      if (global.display.get_n_monitors() <= 0) throw new Error('No monitor available');
       const shooter = new Shell.Screenshot();
       const stream = Gio.MemoryOutputStream.new_resizable();
       const [width, height] = global.display.get_size();
@@ -1022,7 +1054,7 @@ export default class WinRectsExtension extends Extension {
     return true;
   }
   MoveCursor(x, y) {
-    if (!this._cursor) return;
+    this._ensureCursor();
     this._stopPath();
     const revealBadge = !this._cursor.visible;
     this._cursorX = x;
@@ -1038,7 +1070,7 @@ export default class WinRectsExtension extends Extension {
     if (revealBadge) this._revealBadge();
   }
   ClickPulse(x, y) {
-    if (!this._cursor) return;
+    this._ensureCursor();
     const revealBadge = !this._cursor.visible;
     // A move still settling onto the click point finishes by itself.
     const end = this._path?.samples[this._path.samples.length - 1];
@@ -1066,6 +1098,7 @@ export default class WinRectsExtension extends Extension {
     const rgb = Number.parseInt(match[1], 16);
     this._fillColor = [(rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff];
     this._fillColorCss = `#${match[1].toLowerCase()}`;
+    if (!this._cursor) return;
     if (this._badge) this._badge.set_style(badgeStyle(this._fillColor));
     this._deliveryChip?.queue_repaint();
     this._targetChip?.queue_repaint();
@@ -1080,9 +1113,9 @@ export default class WinRectsExtension extends Extension {
     if (this._cursor) this._cursor.queue_repaint();
   }
   PlayCursorPath(trackJson) {
-    if (!this._cursor) return;
     const track = parseCursorPath(trackJson);
     if (!track) return;
+    this._ensureCursor();
     const revealBadge = !this._cursor.visible;
     const now = nowSeconds();
     this._stopPath();
@@ -1156,6 +1189,7 @@ export default class WinRectsExtension extends Extension {
   SetCursorState(action, delivery, target, active) {
     if (!ACTIONS.has(action)) return;
     if (active) {
+      if (delivery || target) this._ensureCursor();
       this._setCursorState(action, delivery, target);
       this._cueRequested = true;
       this._settleFloat();
@@ -1164,6 +1198,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   SetSessionLabel(label) {
+    this._sessionLabel = label;
     if (!this._badgeLabel || !this._badge) return;
     this._badgeLabel.set_text(label);
     if (label.length === 0 || !this._cursor?.visible) {
@@ -1231,13 +1266,10 @@ export default class WinRectsExtension extends Extension {
     }
   }
   HideCursor() {
-    this._stopPath();
-    if (this._cursor) this._cursor.hide();
-    if (this._badge) this._badge.hide();
+    this._destroyCursor();
     this._badgeRevealedAt = null;
     this._modifierFadeAt = null;
     this._delivery = '';
     this._target = '';
-    this._updateModifierChips();
   }
 }
