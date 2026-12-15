@@ -27,7 +27,7 @@ class Actor {
   set_pivot_point() {}
   set_style() {}
   add_child() {}
-  destroy() {}
+  destroy() { this.handlers.destroy?.(); }
   get_preferred_width() { return [0, 60]; }
   set_text(text) { this.text = text; }
   get_text() { return this.text ?? ''; }
@@ -101,6 +101,7 @@ globalThis.helperMocks = {
     timeout_add: (_priority, _ms, callback) => { const id = nextTimer++; timers.set(id, callback); return id; },
     source_remove: (id) => { timers.delete(id); },
   },
+  Meta: { WindowType: {} },
   Shell: { Screenshot: class {} },
   St: { DrawingArea: Actor, Label: Actor, BoxLayout: Actor },
   Clutter: { ActorAlign: { CENTER: 0 }, AnimationMode: { EASE_OUT_CUBIC: 0 } },
@@ -141,8 +142,6 @@ globalThis.helperClock = 100;
 const { default: Extension } = await import(extension);
 const helper = new Extension();
 helper.enable();
-const cursor = actors.find((actor) => actor.handlers.repaint && actor.width === 112);
-assert.ok(cursor, 'the cursor actor');
 
 // Paint one frame at `now`. The arrow body is the opaque fill in the session
 // colour; its path starts at the tip.
@@ -178,6 +177,8 @@ helper.SetCursorLook(JSON.stringify({
 
 // Rest: placed and settled, so the tip is exactly on the point.
 helper.PlayCursorPath(JSON.stringify({ samples: [[0, 300, 200, 0, 0, 0]], arrival: null, rest: [0, 0, 0] }));
+const cursor = actors.find((actor) => actor.handlers.repaint && actor.width === 112);
+assert.ok(cursor, 'the cursor actor');
 const rest = paint(100);
 near(rest.tip, [300, 200], 'at rest');
 
