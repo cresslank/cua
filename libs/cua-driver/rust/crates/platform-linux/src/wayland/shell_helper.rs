@@ -59,9 +59,10 @@ pub const WINDOW_PREVIEW_API_VERSION: u32 = 10;
 pub const POSE_CURSOR_API_VERSION: u32 = 11;
 
 #[derive(Debug, Clone)]
-struct ShellWindow {
-    info: WindowInfo,
-    focused: bool,
+pub(crate) struct ShellWindow {
+    pub(crate) info: WindowInfo,
+    pub(crate) window_type: Option<String>,
+    pub(crate) focused: bool,
 }
 
 pub fn available() -> bool {
@@ -610,11 +611,15 @@ fn exact_window_focused(windows: &[ShellWindow], window_id: u32) -> bool {
 /// vector means the trusted helper found no owned windows.
 pub fn trusted_window_ids_for_pid(pid: u32) -> Option<Vec<u64>> {
     Some(
-        trusted_shell_windows(Some(pid), operation_deadline(CALL_CAP))?
+        trusted_windows_for_pid(pid)?
             .into_iter()
             .map(|window| window.info.xid)
             .collect(),
     )
+}
+
+pub(crate) fn trusted_windows_for_pid(pid: u32) -> Option<Vec<ShellWindow>> {
+    trusted_shell_windows(Some(pid), operation_deadline(CALL_CAP))
 }
 
 /// The window the verified Shell owner reports focused, `None` when none is.
@@ -740,6 +745,10 @@ fn parse_shell_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<ShellWi
                     .and_then(|value| usize::try_from(value).ok());
 
                 Some(ShellWindow {
+                    window_type: window
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
                     info: WindowInfo {
                         xid: id,
                         pid: Some(pid),
@@ -1228,8 +1237,20 @@ mod tests {
         assert!(exact_shell_window(&windows, 6079, 438).is_none());
     }
 
+    #[test]
+    fn parse_shell_windows_preserves_optional_type() {
+        let raw = r#"[
+            {"id":1,"pid":42,"x":0,"y":0,"w":10,"h":10,"type":"popup_menu"},
+            {"id":2,"pid":42,"x":0,"y":0,"w":10,"h":10}
+        ]"#;
+        let windows = parse_shell_windows(raw, Some(42)).unwrap();
+        assert_eq!(windows[0].window_type.as_deref(), Some("popup_menu"));
+        assert_eq!(windows[1].window_type, None);
+    }
+
     fn shell_window(id: u64, pid: u32, x: i32, focused: bool) -> ShellWindow {
         ShellWindow {
+            window_type: None,
             info: WindowInfo {
                 xid: id,
                 pid: Some(pid),
