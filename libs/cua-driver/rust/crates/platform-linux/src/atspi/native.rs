@@ -976,46 +976,46 @@ async fn pid_of(
     dbus.get_connection_unix_process_id(bus).await.ok()
 }
 
+mod flatpak;
+use flatpak::PidMatch;
+
 /// Keep the first matching application as a compatibility fallback, but allow
 /// a later registration with a real child tree to win. Some Qt processes
 /// publish an empty application object before their populated one (#2678,
 /// #2706).
 struct ApplicationSelection<T> {
-    target_pid: u32,
-    fallback: Option<T>,
-    populated: Vec<T>,
+    best: Option<(bool, PidMatch)>,
+    selected: Option<T>,
+    count: usize,
 }
 
 impl<T> ApplicationSelection<T> {
-    fn new(target_pid: u32) -> Self {
+    fn new() -> Self {
         Self {
-            target_pid,
-            fallback: None,
-            populated: Vec::new(),
+            best: None,
+            selected: None,
+            count: 0,
         }
     }
 
-    fn matches_pid(&self, candidate_pid: Option<u32>) -> bool {
-        candidate_pid == Some(self.target_pid)
-    }
-
-    /// Retain every populated exact-PID candidate so resolution can reject an
-    /// ambiguous registry instead of silently choosing whichever entry sorted
-    /// first. The first childless candidate remains the compatibility fallback
-    /// for applications that genuinely expose no top-level accessibles.
-    fn consider_matching(&mut self, candidate: T, has_children: bool) {
-        if has_children {
-            self.populated.push(candidate);
-        } else if self.fallback.is_none() {
-            self.fallback = Some(candidate);
+    fn consider_matching(&mut self, identity: PidMatch, candidate: T, has_children: bool) {
+        // Prefer a real tree, then direct ownership. Only populated ties
+        // at the winning priority make the selection ambiguous.
+        let rank = (has_children, identity);
+        if self.best < Some(rank) {
+            self.best = Some(rank);
+            self.selected = Some(candidate);
+            self.count = 1;
+        } else if has_children && self.best == Some(rank) {
+            self.count += 1;
         }
     }
 
-    fn into_selected(mut self) -> std::result::Result<Option<T>, usize> {
-        match self.populated.len() {
-            0 => Ok(self.fallback),
-            1 => Ok(self.populated.pop()),
-            count => Err(count),
+    fn into_selected(self) -> std::result::Result<Option<T>, usize> {
+        if self.count > 1 {
+            Err(self.count)
+        } else {
+            Ok(self.selected)
         }
     }
 }
@@ -1082,7 +1082,10 @@ async fn resolve_app_for_pid<'a>(
         "registry root has {} application(s); seeking pid {pid}",
         apps.len()
     );
-    let mut selection = ApplicationSelection::new(pid);
+    let mut selection = ApplicationSelection::new();
+    let matches_pid = flatpak::matcher(pid, |pid, file| {
+        std::fs::read_to_string(format!("/proc/{pid}/{file}")).ok()
+    });
     // Retained for a name-based fallback pass below (#2706-adjacent gap): a
     // blind prelaunched app whose AT-SPI application object registered under
     // a *different* pid than the one the caller targets (e.g. a launcher
@@ -1104,12 +1107,12 @@ async fn resolve_app_for_pid<'a>(
             }
         };
         dlog!("  app bus={:?} pid={:?}", child.name_as_str(), cpid);
-        if !selection.matches_pid(cpid) {
+        let Some(identity) = cpid.and_then(&matches_pid) else {
             if let Some(cpid) = cpid {
                 other_apps.push((child, cpid));
             }
             continue;
-        }
+        };
         let child = match RawObjectRef::from_atspi(&child) {
             Some(child) => child,
             None => continue,
@@ -1138,13 +1141,13 @@ async fn resolve_app_for_pid<'a>(
         };
         let has_children = children.as_ref().is_some_and(|c| !c.is_empty());
         dlog!("  matching app has_children={has_children}");
-        selection.consider_matching(ResolvedApp { app, children }, has_children);
+        selection.consider_matching(identity, ResolvedApp { app, children }, has_children);
     }
     match selection.into_selected() {
         Ok(Some(app)) => Ok(Some(app)),
         Ok(None) => {
-            dlog!("no application accessible matched pid {pid} by exact pid; trying WM_CLASS/process-name fallback");
-            // Exact-pid match failed. Fall back to matching by process
+            dlog!("no application accessible matched pid {pid}; trying WM_CLASS/process-name fallback");
+            // Neither direct nor proxied ownership matched. Fall back to matching by process
             // executable name across every OTHER AT-SPI-registered
             // application; accept it only when exactly one candidate shares
             // the target's process name, so an ambiguous match still
@@ -9776,7 +9779,7 @@ mod coord_tests {
         is_activation_action, is_anonymous_wrapper, is_indexable_capabilities, listing_state,
         project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
         screen_extent_rebase, select_click_target, select_web_document, wayland_window_origin,
-        ApplicationSelection, ParentChain,
+        ApplicationSelection, ParentChain, PidMatch,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -9789,10 +9792,11 @@ mod coord_tests {
             (Some(target_pid), "empty-root", false),
             (Some(target_pid), "live-tree", true),
         ];
-        let mut selection = ApplicationSelection::new(target_pid);
+        let matches_pid = super::flatpak::matcher(target_pid, |_, _| None);
+        let mut selection = ApplicationSelection::new();
         for (pid, app, has_children) in candidates {
-            if selection.matches_pid(pid) {
-                selection.consider_matching(app, has_children);
+            if let Some(identity) = pid.and_then(&matches_pid) {
+                selection.consider_matching(identity, app, has_children);
             }
         }
 
@@ -9801,18 +9805,18 @@ mod coord_tests {
 
     #[test]
     fn childless_exact_pid_application_remains_the_fallback() {
-        let mut selection = ApplicationSelection::new(4242);
-        selection.consider_matching("first-empty", false);
-        selection.consider_matching("second-empty", false);
+        let mut selection = ApplicationSelection::new();
+        selection.consider_matching(PidMatch::Exact, "first-empty", false);
+        selection.consider_matching(PidMatch::Exact, "second-empty", false);
 
         assert_eq!(selection.into_selected(), Ok(Some("first-empty")));
     }
 
     #[test]
     fn multiple_populated_exact_pid_applications_are_ambiguous() {
-        let mut selection = ApplicationSelection::new(4242);
-        selection.consider_matching("first-live-tree", true);
-        selection.consider_matching("second-live-tree", true);
+        let mut selection = ApplicationSelection::new();
+        selection.consider_matching(PidMatch::Exact, "first-live-tree", true);
+        selection.consider_matching(PidMatch::Exact, "second-live-tree", true);
 
         assert_eq!(selection.into_selected(), Err(2));
     }
